@@ -42,6 +42,9 @@ def main(argv=None):
     parser.add_argument("audio", type=Path, nargs="?", help="speech recording")
     parser.add_argument("--example", action="store_true", help="use the bundled portrait and English speech")
     parser.add_argument("-o", "--output", type=Path, default=Path("out.mp4"), help="output MP4 (default: out.mp4)")
+    parser.add_argument("--stream", action="store_true",
+                        help="render through the live pipeline, pushing the audio at real-time pace, and report how "
+                             "far the video is behind the audio")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
     if args.example and (args.photo or args.audio):
@@ -72,6 +75,14 @@ def main(argv=None):
             temp = stack.enter_context(_render_directory(args.output.parent))
             print(f"Rendering {photo.name} with {audio.name}...", file=sys.stderr, flush=True)
             avatar = Avatar(photo)
+            if args.stream:
+                from .live import speak_live
+
+                stats = speak_live(avatar, audio, temp / "render.mp4")
+                (temp / "render.mp4").replace(args.output)
+                print(f"{args.output} ({stats['frames']} frames, {avatar.backend}, streamed: video "
+                      f"{stats['latency_ms_median']} ms behind the audio, p95 {stats['latency_ms_p95']} ms)")
+                return 0
             video = avatar.speak(audio, temp / "render.mp4")
             video.replace(args.output)
             stats = avatar.last_stats

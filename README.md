@@ -9,6 +9,16 @@ Turn one photo and a speech clip into a lip-synced talking-head video. English a
 paintings are public domain; photos: Wikimedia Commons and Alisha Rai (credits in <a href="https://github.com/Ampixa/talkinghead/blob/main/examples/ATTRIBUTION.md">examples/ATTRIBUTION.md</a>; videos from CC BY-SA photos are CC BY-SA)</sub></p>
 
 
+## In this fork
+
+- **Live streaming** from a photo: push speech as it arrives and get frames about 0.6 s behind it, alongside the
+  offline `speak()`. See [Live streaming](#live-streaming).
+- **Core ML compute units chosen by measurement** on the first load and cached: on an M5 Max with macOS 27.2 the
+  bundled example renders at 28 ms/frame instead of 224 ms. See [Which tier does this machine get?](#which-tier-does-this-machine-get)
+
+Install this fork on Apple silicon with
+`uv tool install --python 3.11 "git+https://github.com/omsd512-W/talkinghead.git"`.
+
 ## What's faster in this release
 
 - **Windows GPUs without TensorRT (DirectX 12):** the new ONNX Runtime renderer runs on the GPU through DirectML.
@@ -87,6 +97,35 @@ avatar.speak("speech.wav", "out2.mp4", emotion="happy", head_motion=1.2, gesture
 - **Earlier NVIDIA benchmarks**: TensorRT render loop 40.0–44.4 ms/frame on an RTX 3050 Ti laptop GPU across recorded runs.
 - **Small**: the real-time model set is a 172.9 MB download (Core ML) or 168 MB (ONNX for TensorRT); the full-quality set is 248 MB.
 - **Lip sync close to the original Ditto, not equal to it**: see [Measured](#measured) for what was measured on which build.
+
+## Live streaming
+
+`Avatar.stream()` renders while the speech is still arriving, for example from a microphone or a speech model.
+It takes 16 kHz mono samples (float32 in [-1, 1] or int16) in chunks of any size and delivers 25 fps frames of the
+whole photo as RGB arrays. Frame i shows the audio from i × 40 ms to (i + 1) × 40 ms.
+
+```python
+from ampixa_talkinghead import Avatar
+
+avatar = Avatar("photo.jpg")
+with avatar.stream(on_frame=lambda i, frame: show(frame), emotion=None, head_motion=1.0) as stream:
+    for chunk in speech_chunks():               # leaving the block waits for the last frame
+        stream.push(chunk)
+```
+
+Without `on_frame`, iterate the stream from another thread: `for i, frame in stream: ...`.
+`talkinghead --stream photo.jpg speech.wav -o out.mp4` pushes a recording at real-time pace and reports how far the
+video is behind the audio.
+
+On an M5 Max with macOS 27.2, a frame is ready about 600 ms after its audio (p95 650 ms), and the delay does not
+grow: on an 18.6 s clip the median was 581 ms over the first 5 s and 582 ms over the last 5 s. Of that, 160 ms is audio the network waits for and the rest is
+the motion window step and rendering. The design follows Ditto's online pipeline: audio features in 200 ms chunks
+with 1 s of earlier and 160 ms of later context, and the 80-frame motion window moving 5 frames at a time over a
+75-frame overlap ([live.py](ampixa_talkinghead/live.py) explains each step).
+
+Differences from `speak()`: photos only, no gestures, and expressions differ from the offline video, because the
+motion is not smoothed over the whole clip and the windows overlap far more than in training. On the English
+example the mouth follows the audio energy about as closely as offline (correlation 0.72 against 0.73).
 
 ## Local web app
 

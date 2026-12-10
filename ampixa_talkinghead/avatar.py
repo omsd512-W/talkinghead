@@ -303,15 +303,7 @@ class Avatar:
             raise ValueError(f"{audio} contains no audio")
         n = math.ceil(len(wav) / SR * FPS)
         feat = self._audio_features(wav, n)
-        _seed(seed)
-        noise_rng = np.random.default_rng(seed)
-        self._noise = lambda: noise_rng.standard_normal((1, 80, 265), dtype=np.float32)
-        if self._motion is None:
-            if self.network_backend == "onnx":
-                from .onnx_runtime import OneStepMotion
-                self._motion = OneStepMotion(self._onnx_networks(), lambda: self._noise())
-            else:
-                self._motion = _TorchOneStepMotion(lambda: self._noise())
+        self._reset_motion(seed)
         motion = self._motion_seq(feat, _emotion(emotion, self.kw["emo"]))
         t1 = time.perf_counter()
         spec = []
@@ -325,6 +317,62 @@ class Avatar:
         self.last_stats = {"frames": n, "audio_motion_s": round(t1 - t0, 2), **stats, "backend": self.backend,
                            "renderer_attempts": list(self._render.attempts)}
         return out
+
+    def stream(self, on_frame=None, emotion=None, head_motion=None, seed=1):
+        """Start live rendering from a photo: push 16 kHz mono speech as it arrives and get 25 fps frames back about
+        0.6 s behind the audio. See live.LiveStream. One stream or speak() call per Avatar at a time."""
+        from .live import LiveStream
+        return LiveStream(self, on_frame=on_frame, emotion=emotion, head_motion=head_motion, seed=seed)
+
+    def _reset_motion(self, seed):
+        _seed(seed)
+        noise_rng = np.random.default_rng(seed)
+        self._noise = lambda: noise_rng.standard_normal((1, 80, 265), dtype=np.float32)
+        if self._motion is None:
+            if self.network_backend == "onnx":
+                from .onnx_runtime import OneStepMotion
+                self._motion = OneStepMotion(self._onnx_networks(), lambda: self._noise())
+            else:
+                self._motion = _TorchOneStepMotion(lambda: self._noise())
+
+    def _renderer(self):
+        if self._render is None:
+            self._render, self.backend = renderers.create(self.renderer_choice)
+        return self._render
+
+    def _stitcher(self, head_motion, n):
+        """MotionStitch for `n` frames (-1: unknown length, as in a live stream)."""
+        kw, info = self.kw, self.info
+        if self._stitch is None:
+            if self.network_backend == "onnx":
+                self._stitch = self._onnx_networks().stitch
+            else:
+                try:
+                    import torch
+                    from .nets.stitching_network import StitchingNetwork
+                except ImportError as exc:
+                    raise ImportError("the PyTorch network backend requires ampixa-talkinghead[torch]") from exc
+                st = StitchingNetwork()
+                sd = torch.load(weights.path("common/stitch_network.pth"), map_location="cpu", weights_only=True)["retarget_shoulder"]
+                st.load_state_dict({k.replace("module.", ""): v.float() for k, v in sd.items()})
+                st.eval()
+
+                def stitch(kp_s, kp_d):
+                    with torch.no_grad():
+                        return st(torch.from_numpy(kp_s), torch.from_numpy(kp_d)).numpy()
+
+                self._stitch = stitch
+        ctrl = dict(kw["overall_ctrl_info"])
+        if head_motion != 1.0:
+            ctrl["pose_gain"] = float(head_motion)
+        ms = MotionStitch(self._stitch)
+        ms.setup(N_d=kw["N_d"], use_d_keys=kw["use_d_keys"], relative_d=kw["relative_d"], drive_eye=kw["drive_eye"],
+                 delta_eye_arr=kw["delta_eye_arr"], delta_eye_open_n=kw["delta_eye_open_n"],
+                 fade_out_keys=tuple(kw["fade_out_keys"]), fade_type=kw["fade_type"], flag_stitching=kw["flag_stitching"],
+                 is_image_flag=info["is_image_flag"], x_s_info=info["x_s_info_lst"][0], d0=None, ch_info=kw["ch_info"],
+                 overall_ctrl_info=ctrl)
+        ms.set_Nd(n)
+        return ms
 
     def _audio_features(self, wav, n):
         if self.network_backend == "onnx":
@@ -367,38 +415,9 @@ class Avatar:
         return a2m.cvt_fmt(res)
 
     def _render_video(self, motion, n, gest, head_motion, out, audio):
-        kw, info = self.kw, self.info
-        if self._render is None:
-            self._render, self.backend = renderers.create(self.renderer_choice)
-        if self._stitch is None:
-            if self.network_backend == "onnx":
-                self._stitch = self._onnx_networks().stitch
-            else:
-                try:
-                    import torch
-                    from .nets.stitching_network import StitchingNetwork
-                except ImportError as exc:
-                    raise ImportError("the PyTorch network backend requires ampixa-talkinghead[torch]") from exc
-                st = StitchingNetwork()
-                sd = torch.load(weights.path("common/stitch_network.pth"), map_location="cpu", weights_only=True)["retarget_shoulder"]
-                st.load_state_dict({k.replace("module.", ""): v.float() for k, v in sd.items()})
-                st.eval()
-
-                def stitch(kp_s, kp_d):
-                    with torch.no_grad():
-                        return st(torch.from_numpy(kp_s), torch.from_numpy(kp_d)).numpy()
-
-                self._stitch = stitch
-        ctrl = dict(kw["overall_ctrl_info"])
-        if head_motion != 1.0:
-            ctrl["pose_gain"] = float(head_motion)
-        ms = MotionStitch(self._stitch)
-        ms.setup(N_d=kw["N_d"], use_d_keys=kw["use_d_keys"], relative_d=kw["relative_d"], drive_eye=kw["drive_eye"],
-                 delta_eye_arr=kw["delta_eye_arr"], delta_eye_open_n=kw["delta_eye_open_n"],
-                 fade_out_keys=tuple(kw["fade_out_keys"]), fade_type=kw["fade_type"], flag_stitching=kw["flag_stitching"],
-                 is_image_flag=info["is_image_flag"], x_s_info=info["x_s_info_lst"][0], d0=None, ch_info=kw["ch_info"],
-                 overall_ctrl_info=ctrl)
-        ms.set_Nd(n)
+        info = self.info
+        self._renderer()
+        ms = self._stitcher(head_motion, n)
 
         video = out.with_name(out.stem + ".video.mp4")
         photo = info["is_image_flag"]
