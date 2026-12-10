@@ -175,10 +175,13 @@ encoding run in a separate process during `speak()` and are not timed either. Th
 
 How the backend is chosen:
 
-- **Apple silicon**: Core ML. The warp network runs on all compute units. The decoder runs on the Neural
-  Engine if its output matches a stored reference (checked once per load); otherwise it moves to all
-  compute units and then the GPU. On the M2 Ultra tested with macOS 14.6, the first two configurations failed the
-  accuracy check and CPU+GPU passed. On M3 Pro the Neural Engine also gives wrong output for this decoder. Frames go through in batches
+- **Apple silicon**: Core ML. Each load times the warp network on all compute units and on CPU+GPU, and the
+  decoder on the Neural Engine, all compute units and CPU+GPU, then keeps the fastest setting for each (about
+  1 s extra at load). A decoder setting is skipped if its output does not match a stored reference. On the M2
+  Ultra tested with macOS 14.6, only CPU+GPU passed the accuracy check. On M3 Pro the Neural Engine also gives wrong
+  output for this decoder. On an M5 Max with macOS 27.2, all compute units put the warp's convolutions and
+  resampling on the CPU (about 203 ms/frame against 17 ms on CPU+GPU), and the GPU decoder is twice as fast as the
+  Neural Engine; the bundled example renders at 28 ms/frame instead of 224 ms. Frames go through in batches
   of 4, with paste-back and the hardware H.264 encoder in a child process.
 - **NVIDIA**: TensorRT engines are built from ONNX on first use and cached per GPU in
   `~/.cache/ampixa_talkinghead/tensorrt/`. With working PyTorch CUDA and no TensorRT, the default is PyTorch CUDA.

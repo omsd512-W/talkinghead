@@ -261,39 +261,74 @@ class TorchRenderer:
         return img.float().clamp(0, 1).cpu().numpy()
 
 
+WARP_UNITS = ("ALL", "CPU_AND_GPU")
+DECODER_UNITS = ("CPU_AND_NE", "ALL", "CPU_AND_GPU")
+TIMED_CALLS = 2  # per setting, after the first (checked) prediction
+
+
+def _seconds_per_call(model, feed, calls=TIMED_CALLS):
+    t = time.perf_counter()
+    for _ in range(calls):
+        model.predict(feed)
+    return (time.perf_counter() - t) / calls
+
+
+def _fastest_coreml(name, path, settings, feed, check=None):
+    """Load `path` on each compute-unit setting, skip settings that fail to load or predict or whose output fails
+    `check(units, output)` (which returns a reason or None), time the rest and return (model, units) for the fastest."""
+    failures, first_error, timed = [], None, {}
+    for units in settings:
+        try:
+            model = _CoreMLModel(path, units)
+            reason = check(units, model.predict(feed)) if check else None
+            if reason is None:
+                timed[units] = (_seconds_per_call(model, feed), model)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+            reason = f"{type(exc).__name__}: {exc}"
+        if reason is not None:
+            failures.append(f"{units}: {reason}")
+            log.warning("Core ML %s rejected %s: %s", name, units, reason)
+    if not timed:
+        raise RuntimeError(f"Core ML {name} failed on every compute unit: " + "; ".join(failures)) from first_error
+    units = min(timed, key=lambda u: timed[u][0])
+    log.info("Core ML %s on %s (%s ms/frame)", name, units,
+             ", ".join(f"{u} {s * 1000:.1f}" for u, (s, _) in timed.items()))
+    return timed[units][1], units
+
+
 class CoreMLRenderer:
-    """Warp on ComputeUnit.ALL everywhere. Decoder on CPU_AND_NE (fastest on M4 Pro) unless its output fails a check
-    against a stored PyTorch reference (on macOS 14 and M3 Pro the Neural Engine output is wrong), then ALL and GPU."""
+    """Each network runs on whichever compute-unit setting is fastest, timed once per load. The best setting depends
+    on the chip and macOS version: on M4 Pro the warp is fastest on ALL and the decoder on CPU_AND_NE, while on M5 Max
+    with macOS 27 the warp takes about 203 ms/frame on ALL and 17 ms on CPU_AND_GPU, and the decoder 16.9 ms on
+    CPU_AND_NE and 7.6 ms on CPU_AND_GPU. Decoder settings whose output fails a check against a stored PyTorch
+    reference are skipped (on macOS 14 and M3 Pro the Neural Engine output is wrong)."""
 
     batch = BATCH
 
     def __init__(self):
-        self.warp = _CoreMLModel(weights.path("coreml/warp.mlpackage"), "ALL")
+        rng = np.random.default_rng(0)
+        kp = (rng.random((1, 21, 3)) * 2 - 1).astype(np.float32)
+        warp_feed = {"f_s": rng.standard_normal((1, 32, 16, 64, 64)).astype(np.float32), "kp_s": kp, "kp_d": kp}
+        self.warp, self.warp_units = _fastest_coreml("warp", weights.path("coreml/warp.mlpackage"), WARP_UNITS,
+                                                     warp_feed)
         with np.load(weights.path("coreml/decoder_ref.npz")) as ref:
             x = np.random.default_rng(int(ref["seed"])).standard_normal((1, 256, 64, 64)).astype(np.float32)
             y = ref["img"].astype(np.float32)
-        path = weights.path("coreml/decoder.mlpackage")
-        failures = []
-        first_error = None
-        for units in ("CPU_AND_NE", "ALL", "CPU_AND_GPU"):
-            try:
-                dec = _CoreMLModel(path, units)
-                got = next(iter(dec.predict({"feat": x}).values()))
-                psnr = 10 * np.log10(1.0 / max(float(np.mean((got - y) ** 2)), 1e-12))
-            except Exception as exc:
-                if first_error is None:
-                    first_error = exc
-                reason = f"{type(exc).__name__}: {exc}"
-            else:
-                if psnr >= NE_MIN_PSNR:
-                    break
-                reason = f"{psnr:.1f} dB vs reference (minimum {NE_MIN_PSNR:.0f} dB)"
-            failures.append(f"{units}: {reason}")
-            log.warning("Core ML decoder rejected %s: %s", units, reason)
-        else:
-            raise RuntimeError("Core ML decoder failed on every compute unit: " + "; ".join(failures)) from first_error
-        self.decoder, self.decoder_units, self.decoder_psnr = dec, units, psnr
-        log.info("Core ML decoder on %s (%.1f dB vs reference)", units, psnr)
+        psnr = {}
+
+        def matches_reference(units, out):
+            got = next(iter(out.values()))
+            psnr[units] = 10 * np.log10(1.0 / max(float(np.mean((got - y) ** 2)), 1e-12))
+            if psnr[units] < NE_MIN_PSNR:
+                return f"{psnr[units]:.1f} dB vs reference (minimum {NE_MIN_PSNR:.0f} dB)"
+            return None
+
+        self.decoder, self.decoder_units = _fastest_coreml("decoder", weights.path("coreml/decoder.mlpackage"),
+                                                           DECODER_UNITS, {"feat": x}, matches_reference)
+        self.decoder_psnr = psnr[self.decoder_units]
+        log.info("Core ML decoder output %.1f dB vs reference", self.decoder_psnr)
 
     def __call__(self, f_s, kp_s, kp_d):
         feeds = [{"f_s": f_s[i], "kp_s": kp_s[i:i + 1], "kp_d": kp_d[i:i + 1]} for i in range(len(kp_s))]
