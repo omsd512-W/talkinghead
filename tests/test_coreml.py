@@ -47,6 +47,7 @@ def decoder_probe(monkeypatch, tmp_path):
     np.savez(tmp_path / "decoder_ref.npz", seed=1, img=np.zeros(1))
     monkeypatch.setattr(renderers.weights, "path", lambda name: tmp_path / name.split("/")[-1])
     monkeypatch.setattr(renderers, "apple_silicon", lambda: True)
+    monkeypatch.setattr(renderers, "COREML_UNITS_CACHE", tmp_path / "coreml_units.json")
     attempts = []
 
     def inject(outcomes):
@@ -101,6 +102,39 @@ def test_each_network_runs_on_its_fastest_setting(decoder_probe, monkeypatch, ms
     assert attempts == ["CPU_AND_NE", "ALL", "CPU_AND_GPU"]
     assert sorted(timed) == sorted(ms)  # the decoder setting that failed the check is never timed
     assert renderer.decoder_psnr >= renderers.NE_MIN_PSNR
+
+
+def _fake_timing(monkeypatch, ms):
+    timed = []
+
+    def seconds(model, feed):
+        timed.append(f"{model.name.split('.')[0]} {model.units}")
+        return ms.get(timed[-1], 50.0) / 1000
+
+    monkeypatch.setattr(renderers, "_seconds_per_call", seconds)
+    return timed
+
+
+def test_later_loads_reuse_the_cached_choice_without_timing(decoder_probe, monkeypatch):
+    decoder_probe({"CPU_AND_NE": 0.0, "ALL": 0.0, "CPU_AND_GPU": 0.0})
+    timed = _fake_timing(monkeypatch, {"warp CPU_AND_GPU": 17.0, "decoder CPU_AND_GPU": 7.6})
+    first, _ = renderers.create()
+    assert len(timed) == 5
+    second, _ = renderers.create()
+    assert len(timed) == 5
+    assert (second.warp_units, second.decoder_units) == (first.warp_units, first.decoder_units) == (
+        "CPU_AND_GPU", "CPU_AND_GPU")
+
+
+def test_cached_choice_that_fails_the_check_is_timed_again(decoder_probe, monkeypatch, caplog):
+    decoder_probe({"CPU_AND_NE": 0.0, "ALL": 0.0, "CPU_AND_GPU": 0.0})
+    _fake_timing(monkeypatch, {"decoder CPU_AND_NE": 5.0})
+    assert renderers.create()[0].decoder_units == "CPU_AND_NE"
+    decoder_probe({"CPU_AND_NE": 1.0, "ALL": 0.0, "CPU_AND_GPU": 0.0})  # e.g. after a macOS update broke the NE
+    _fake_timing(monkeypatch, {"decoder ALL": 9.0, "decoder CPU_AND_GPU": 8.0})
+    assert renderers.create()[0].decoder_units == "CPU_AND_GPU"
+    assert "cached choice CPU_AND_NE rejected" in caplog.text
+    assert renderers.create()[0].decoder_units == "CPU_AND_GPU"  # the new winner is cached
 
 
 def test_decoder_preserves_errors_when_fallback_fails(decoder_probe, monkeypatch):

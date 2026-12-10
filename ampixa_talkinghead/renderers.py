@@ -15,6 +15,7 @@ import hashlib
 import importlib.machinery
 import importlib.metadata
 import importlib.util
+import json
 import logging
 import os
 import platform
@@ -264,6 +265,9 @@ class TorchRenderer:
 WARP_UNITS = ("ALL", "CPU_AND_GPU")
 DECODER_UNITS = ("CPU_AND_NE", "ALL", "CPU_AND_GPU")
 TIMED_CALLS = 2  # per setting, after the first (checked) prediction
+# The fastest setting per chip, macOS version and model file, so only the first load on a machine times them all.
+# Delete the file to time again.
+COREML_UNITS_CACHE = Path.home() / ".cache" / "ampixa_talkinghead" / "coreml_units.json"
 
 
 def _seconds_per_call(model, feed, calls=TIMED_CALLS):
@@ -273,9 +277,53 @@ def _seconds_per_call(model, feed, calls=TIMED_CALLS):
     return (time.perf_counter() - t) / calls
 
 
+def _coreml_cache_key(path):
+    try:
+        chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        chip = ""
+    manifest = Path(path) / "Manifest.json"
+    model = hashlib.sha256(manifest.read_bytes()).hexdigest()[:12] if manifest.is_file() else "?"
+    return f"{chip or platform.machine()} | macOS {platform.mac_ver()[0]} | {Path(path).name} {model}"
+
+
+def _read_units_cache():
+    try:
+        return json.loads(COREML_UNITS_CACHE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_units_cache(key, entry):
+    cache = _read_units_cache()
+    cache[key] = entry
+    try:
+        COREML_UNITS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = COREML_UNITS_CACHE.with_name(f"{COREML_UNITS_CACHE.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cache, indent=1, sort_keys=True))
+        tmp.replace(COREML_UNITS_CACHE)
+    except OSError as exc:
+        log.warning("could not save the Core ML compute-unit choice to %s: %s", COREML_UNITS_CACHE, exc)
+
+
 def _fastest_coreml(name, path, settings, feed, check=None):
-    """Load `path` on each compute-unit setting, skip settings that fail to load or predict or whose output fails
-    `check(units, output)` (which returns a reason or None), time the rest and return (model, units) for the fastest."""
+    """Return (model, units) for the fastest compute-unit setting of the Core ML model at `path`.
+
+    A setting is skipped if it fails to load or predict, or if `check(units, output)` returns a reason. The first load
+    on a machine times every remaining setting and caches the winner; later loads reuse it after the same check."""
+    key = _coreml_cache_key(path)
+    cached = _read_units_cache().get(key, {}).get("units")
+    if cached in settings:
+        try:
+            model = _CoreMLModel(path, cached)
+            reason = check(cached, model.predict(feed)) if check else None
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+        if reason is None:
+            log.info("Core ML %s on %s (cached choice)", name, cached)
+            return model, cached
+        log.warning("Core ML %s: cached choice %s rejected (%s); timing every setting again", name, cached, reason)
     failures, first_error, timed = [], None, {}
     for units in settings:
         try:
@@ -293,17 +341,19 @@ def _fastest_coreml(name, path, settings, feed, check=None):
     if not timed:
         raise RuntimeError(f"Core ML {name} failed on every compute unit: " + "; ".join(failures)) from first_error
     units = min(timed, key=lambda u: timed[u][0])
-    log.info("Core ML %s on %s (%s ms/frame)", name, units,
-             ", ".join(f"{u} {s * 1000:.1f}" for u, (s, _) in timed.items()))
+    ms = {u: round(s * 1000, 1) for u, (s, _) in timed.items()}
+    log.info("Core ML %s on %s (%s ms/frame)", name, units, ", ".join(f"{u} {v}" for u, v in ms.items()))
+    _write_units_cache(key, {"units": units, "ms_per_frame": ms})
     return timed[units][1], units
 
 
 class CoreMLRenderer:
-    """Each network runs on whichever compute-unit setting is fastest, timed once per load. The best setting depends
-    on the chip and macOS version: on M4 Pro the warp is fastest on ALL and the decoder on CPU_AND_NE, while on M5 Max
-    with macOS 27 the warp takes about 203 ms/frame on ALL and 17 ms on CPU_AND_GPU, and the decoder 16.9 ms on
-    CPU_AND_NE and 7.6 ms on CPU_AND_GPU. Decoder settings whose output fails a check against a stored PyTorch
-    reference are skipped (on macOS 14 and M3 Pro the Neural Engine output is wrong)."""
+    """Each network runs on whichever compute-unit setting is fastest, timed on the first load on a machine and then
+    cached (COREML_UNITS_CACHE). The best setting depends on the chip and macOS version: on M4 Pro the warp is fastest
+    on ALL and the decoder on CPU_AND_NE, while on M5 Max with macOS 27 the warp takes about 203 ms/frame on ALL and
+    17 ms on CPU_AND_GPU, and the decoder 16.9 ms on CPU_AND_NE and 7.6 ms on CPU_AND_GPU. Decoder settings whose
+    output fails a check against a stored PyTorch reference are skipped (on macOS 14 and M3 Pro the Neural Engine
+    output is wrong)."""
 
     batch = BATCH
 

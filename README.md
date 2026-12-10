@@ -175,9 +175,11 @@ encoding run in a separate process during `speak()` and are not timed either. Th
 
 How the backend is chosen:
 
-- **Apple silicon**: Core ML. Each load times the warp network on all compute units and on CPU+GPU, and the
-  decoder on the Neural Engine, all compute units and CPU+GPU, then keeps the fastest setting for each (about
-  1 s extra at load). A decoder setting is skipped if its output does not match a stored reference. On the M2
+- **Apple silicon**: Core ML. The first load on a machine times the warp network on all compute units and on
+  CPU+GPU, and the decoder on the Neural Engine, all compute units and CPU+GPU, keeps the fastest setting for each
+  and caches it in `~/.cache/ampixa_talkinghead/coreml_units.json` per chip, macOS version and model file. Later
+  loads reuse it (0.4 s instead of 3.6 s on an M5 Max; delete the file to time again). A decoder setting is
+  skipped if its output does not match a stored reference, which is checked on every load. On the M2
   Ultra tested with macOS 14.6, only CPU+GPU passed the accuracy check. On M3 Pro the Neural Engine also gives wrong
   output for this decoder. On an M5 Max with macOS 27.2, all compute units put the warp's convolutions and
   resampling on the CPU (about 203 ms/frame against 17 ms on CPU+GPU), and the GPU decoder is twice as fast as the
